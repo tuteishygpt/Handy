@@ -96,6 +96,7 @@ tauri-plugin-dialog = "2.6"
 hf-hub = { git = "https://github.com/cjpais/hf-hub", branch = "cancellable-downloads", features = [
   "tokio",
 ] }
+tinyasr = { git = "https://github.com/tuteishygpt/tinyasr.git", rev = "38aa5d9370674cf8be4a9643c2b6db18cdbde9ab" }
 
 [target.'cfg(unix)'.dependencies]
 signal-hook = "0.3"
@@ -214,6 +215,9 @@ tempfile = "3"
 # Test-only tokio features for the local socket servers exercising the
 # resumable HTTP downloader; normal builds keep the leaner feature set.
 tokio = { version = "1.43.0", features = ["macros", "net", "io-util", "sync", "time", "rt-multi-thread"] }
+
+[profile.dev.package.tinyasr]
+opt-level = 3
 
 [profile.release]
 lto = true

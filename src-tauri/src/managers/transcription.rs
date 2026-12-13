@@ -278,6 +278,8 @@ pub struct TranscriptionManager {
     /// Handy's spoken-language detector, loaded in this process on first
     /// use and unloaded with the model.
     language_detector: Arc<LanguageDetector>,
+    /// In-process `tinyasr` engine when a `.tzf` model is loaded.
+    tinyasr: Arc<Mutex<Option<(String, Arc<tinyasr::DirectAsr>)>>>,
 }
 
 impl TranscriptionManager {
@@ -299,6 +301,7 @@ impl TranscriptionManager {
             active_stream_worker: Arc::new(AtomicU64::new(0)),
             job_active: Arc::new(AtomicBool::new(false)),
             language_detector: Arc::new(LanguageDetector::default()),
+            tinyasr: Arc::new(Mutex::new(None)),
         };
 
         // Start the idle watcher
@@ -378,7 +381,7 @@ impl TranscriptionManager {
     pub fn is_model_loaded(&self) -> bool {
         // A transcribe-cpp model stays loaded while it is busy, so a batch
         // run or stream in progress never reads as "unloaded".
-        self.engine.loaded().is_some()
+        self.engine.loaded().is_some() || self.tinyasr.lock().unwrap().is_some()
     }
 
     /// Accelerator changes should not disturb the current transcription. Mark
@@ -400,7 +403,7 @@ impl TranscriptionManager {
     /// loaded model id and the UI in step, so the next use loads the model
     /// again and reports why it can't.
     fn forget_model_if_engine_dropped(&self, model_id: &str, error: &str) {
-        if self.engine.loaded().is_some() {
+        if self.engine.loaded().is_some() || self.tinyasr.lock().unwrap().is_some() {
             return;
         }
         {
@@ -467,6 +470,7 @@ impl TranscriptionManager {
     /// it. Only the worker's exit is left to wait for.
     fn begin_unload(&self) -> Unloading {
         let unloading = self.engine.unload();
+        *self.tinyasr.lock().unwrap() = None;
         self.language_detector.unload();
         {
             let mut current_model = self.current_model_id.lock().unwrap();
@@ -593,70 +597,108 @@ impl TranscriptionManager {
             *current_model = None;
         }
 
-        // The backend is chosen at load time. With an explicit
-        // `device_index` (the --device-index flag) hard-select that
-        // registered device; otherwise re-read the persisted
-        // accelerator preference (so an accelerator change marked for
-        // reload takes effect here). The worker resolves the selector
-        // to a device handle, and rejects an index that isn't a
-        // loadable device (a host without GPU access lists none).
-        let (backend, device) = match device_index {
-            Some(index) => (Backend::Auto, DeviceSelector::Index(index)),
-            None => {
-                let settings = get_settings(&self.app_handle);
-                let accelerator = settings.transcribe_accelerator;
-                match resolve_gpu_device(accelerator, settings.transcribe_gpu_device.as_deref()) {
-                    // Backend::Auto accepts an exact GPU device.
-                    Some(key) => (Backend::Auto, DeviceSelector::Key(key)),
-                    // Without a valid exact device, backend selection
-                    // handles the retired generic GPU state and host
-                    // CPU guard.
-                    None => (select_transcribe_backend(accelerator), DeviceSelector::Auto),
-                }
+        if model_info.filename.ends_with(".tzf") {
+            self.engine.unload().wait();
+            let already_loaded = self
+                .tinyasr
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_some_and(|(loaded_id, _)| loaded_id == model_id);
+            if !already_loaded {
+                *self.tinyasr.lock().unwrap() = None;
+                let bytes = std::fs::read(&model_path).map_err(|e| {
+                    let error_msg =
+                        format!("Failed to read tinyasr model {}: {}", model_path.display(), e);
+                    emit_loading_failed(&error_msg);
+                    anyhow::anyhow!(error_msg)
+                })?;
+                let mut engine = tinyasr::DirectAsr::load(&bytes).map_err(|e| {
+                    let error_msg = format!("Failed to load tinyasr model: {e}");
+                    emit_loading_failed(&error_msg);
+                    anyhow::anyhow!(error_msg)
+                })?;
+                let threads = std::thread::available_parallelism()
+                    .map(|n| n.get().clamp(1, 4))
+                    .unwrap_or(4);
+                engine.set_threads(threads);
+                *self.tinyasr.lock().unwrap() = Some((model_id.to_string(), Arc::new(engine)));
+                info!(
+                    "Loaded tinyasr model '{}' with {} threads",
+                    model_id, threads
+                );
             }
-        };
-        let requested_device = format!("{:?}", device);
-        let info = self
-            .engine
-            .load(LoadSpec {
-                path: model_path.clone(),
+        } else {
+            // Reset any loaded tinyasr model before loading transcribe-cpp so
+            // a failed load never leaves tinyasr active under is_model_loaded().
+            *self.tinyasr.lock().unwrap() = None;
+
+            // The backend is chosen at load time. With an explicit
+            // `device_index` (the --device-index flag) hard-select that
+            // registered device; otherwise re-read the persisted
+            // accelerator preference (so an accelerator change marked for
+            // reload takes effect here). The worker resolves the selector
+            // to a device handle, and rejects an index that isn't a
+            // loadable device (a host without GPU access lists none).
+            let (backend, device) = match device_index {
+                Some(index) => (Backend::Auto, DeviceSelector::Index(index)),
+                None => {
+                    let settings = get_settings(&self.app_handle);
+                    let accelerator = settings.transcribe_accelerator;
+                    match resolve_gpu_device(accelerator, settings.transcribe_gpu_device.as_deref())
+                    {
+                        // Backend::Auto accepts an exact GPU device.
+                        Some(key) => (Backend::Auto, DeviceSelector::Key(key)),
+                        // Without a valid exact device, backend selection
+                        // handles the retired generic GPU state and host
+                        // CPU guard.
+                        None => (select_transcribe_backend(accelerator), DeviceSelector::Auto),
+                    }
+                }
+            };
+            let requested_device = format!("{:?}", device);
+            let info = self
+                .engine
+                .load(LoadSpec {
+                    path: model_path.clone(),
+                    backend,
+                    device,
+                })
+                .map_err(|e| {
+                    // The worker's error already says it failed to load.
+                    let error_msg = e.to_string();
+                    emit_loading_failed(&error_msg);
+                    anyhow::anyhow!(error_msg)
+                })?;
+            // Reconcile the registry's advertised capabilities with the
+            // loaded model's real ones (GGUF metadata) so badges/gating
+            // reflect runtime truth, not the pre-download probe. The
+            // load-completed event below triggers the frontend refresh.
+            let caps = &info.capabilities;
+            self.model_manager.set_runtime_capabilities(
+                model_id,
+                caps.supports_streaming,
+                caps.supports_translate,
+                caps.supports_language_detect,
+                caps.languages.clone(),
+            );
+            // The bound backend may differ from the request (e.g. CPU
+            // fallback under Auto or after a GPU crash); log what loaded.
+            info!(
+                "Loaded transcribe-cpp model '{}' (requested {:?}, requested device {}, \
+                 bound backend '{}', bound device '{}' (uuid {}), supports_streaming={}, \
+                 supports_translate={}, supports_language_detect={})",
+                model_id,
                 backend,
-                device,
-            })
-            .map_err(|e| {
-                // The worker's error already says it failed to load.
-                let error_msg = e.to_string();
-                emit_loading_failed(&error_msg);
-                anyhow::anyhow!(error_msg)
-            })?;
-        // Reconcile the registry's advertised capabilities with the
-        // loaded model's real ones (GGUF metadata) so badges/gating
-        // reflect runtime truth, not the pre-download probe. The
-        // load-completed event below triggers the frontend refresh.
-        let caps = &info.capabilities;
-        self.model_manager.set_runtime_capabilities(
-            model_id,
-            caps.supports_streaming,
-            caps.supports_translate,
-            caps.supports_language_detect,
-            caps.languages.clone(),
-        );
-        // The bound backend may differ from the request (e.g. CPU
-        // fallback under Auto or after a GPU crash); log what loaded.
-        info!(
-            "Loaded transcribe-cpp model '{}' (requested {:?}, requested device {}, \
-             bound backend '{}', bound device '{}' (uuid {}), supports_streaming={}, \
-             supports_translate={}, supports_language_detect={})",
-            model_id,
-            backend,
-            requested_device,
-            info.backend,
-            info.device,
-            info.device_uuid.as_deref().unwrap_or("none"),
-            caps.supports_streaming,
-            caps.supports_translate,
-            caps.supports_language_detect
-        );
+                requested_device,
+                info.backend,
+                info.device,
+                info.device_uuid.as_deref().unwrap_or("none"),
+                caps.supports_streaming,
+                caps.supports_translate,
+                caps.supports_language_detect
+            );
+        }
 
         // Update the current model ID
         {
@@ -776,7 +818,13 @@ impl TranscriptionManager {
     /// diagnostics (e.g. confirming `--device-index` actually bound a GPU rather
     /// than falling back to CPU/auto); `None` when no model is loaded.
     pub fn current_backend(&self) -> Option<String> {
-        self.engine.loaded().map(|info| info.backend)
+        self.engine.loaded().map(|info| info.backend).or_else(|| {
+            self.tinyasr
+                .lock()
+                .unwrap()
+                .as_ref()
+                .map(|_| "tinyasr-cpu".to_string())
+        })
     }
 
     /// Whether a file job is queued or running, which holds the model.
@@ -1065,6 +1113,53 @@ impl TranscriptionManager {
         // A cancel from here on (during the model-load wait or chunk planning
         // included) stops every run of this transcription.
         let mark = self.engine.cancel_mark();
+        {
+            let mut is_loading = self.is_loading.lock().unwrap();
+            while *is_loading {
+                is_loading = self.loading_condvar.wait(is_loading).unwrap();
+            }
+        }
+        let tinyasr_loaded = self
+            .tinyasr
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|(_, engine)| Arc::clone(engine));
+
+        if let Some(engine) = tinyasr_loaded {
+            self.touch_activity();
+            let settings = get_settings(&self.app_handle);
+            let active_model = self
+                .get_current_model()
+                .unwrap_or_else(|| settings.selected_model.clone());
+            let model_info = self.model_manager.get_model_info(&active_model);
+            let plan = crate::language_detection::plan_for(&settings, model_info.as_ref(), false);
+            let decision = self.decide_language(&settings, &plan, &audio);
+            let lang = match crate::managers::model::canonical_language_code(decision.intent()) {
+                code @ ("be" | "ru" | "en") => code.to_string(),
+                _ => "be".to_string(),
+            };
+            let (_, raw_text) = engine
+                .full_novad(&audio, &lang, tinyasr::DEFAULT_BEAM, 0)
+                .map_err(|e| anyhow::anyhow!("tinyasr transcribe error: {e}"))?;
+
+            let setup = RunSetup {
+                run_options: RunOptions::default(),
+                language: LanguageDecision {
+                    language: Some(lang.clone()),
+                    source: decision.source,
+                },
+                languages: vec!["be".into(), "ru".into(), "en".into()],
+                applied_language_hint: Some(lang),
+                output_was_translated: false,
+            };
+            return Ok(RunOutcome {
+                setup,
+                text: raw_text,
+                model_detected_language: None,
+            });
+        }
+
         self.touch_activity();
         let batch = self.batch_context(&audio)?;
         self.transcribe_cpp(mark, batch, audio)
@@ -1114,15 +1209,14 @@ impl TranscriptionManager {
         )
     }
 
-    /// Resolves `plan` with the transcription's `audio` into the run setup
-    /// every run of it uses. Detection runs only for a detect plan.
-    fn setup_for(
+    /// Resolves `plan` with the transcription's `audio` into the language
+    /// decision used by both `transcribe-cpp` and `tinyasr`.
+    fn decide_language(
         &self,
-        info: &LoadedInfo,
         settings: &AppSettings,
         plan: &Plan,
         audio: &[f32],
-    ) -> RunSetup {
+    ) -> LanguageDecision {
         // No VAD pass when the detector isn't there to use the speech.
         let speech = if !plan.detects() {
             Some(Vec::new())
@@ -1145,6 +1239,19 @@ impl TranscriptionManager {
             language.intent(),
             language.source
         );
+        language
+    }
+
+    /// Resolves `plan` with the transcription's `audio` into the run setup
+    /// every run of it uses. Detection runs only for a detect plan.
+    fn setup_for(
+        &self,
+        info: &LoadedInfo,
+        settings: &AppSettings,
+        plan: &Plan,
+        audio: &[f32],
+    ) -> RunSetup {
+        let language = self.decide_language(settings, plan, audio);
         run_setup(info, settings, language)
     }
 

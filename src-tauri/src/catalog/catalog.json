@@ -4358,6 +4358,35 @@
         "Q5_K_M": {"filename": "whisper-tiny.en-Q5_K_M.gguf", "size": 44135072, "sha256": "610a75700023ffd74df1ab538353525d0a82a3e35702b923e955e69422519740"},
         "Q4_K_M": {"filename": "whisper-tiny.en-Q4_K_M.gguf", "size": 43545248, "sha256": "3bfa6200aa12a21409445401f7871b5c733546dc45a29eb4871fcb3c7954e08b"}
       }
+    },
+    {
+      "id": "small-be-asr",
+      "name": "Small Belarusian ASR (tinyasr)",
+      "description": "Compact and fast Belarusian, Russian, and English model (Zipformer2 RNN-T, CPU)",
+      "repository": "archivartaunik/small_be_asr",
+      "revision": "9fa0387f54680217f50aa7c74e704b37b3a7045f",
+      "previousRevisions": [],
+      "license": "gpl-3.0",
+      "family": "tinyasr",
+      "parameters": "63M",
+      "languages": ["be", "ru", "en"],
+      "capabilities": {
+        "streaming": false,
+        "translate": false,
+        "languageDetection": false,
+        "timestamps": false
+      },
+      "quant": "Q8_0",
+      "role": "asr",
+      "curated": true,
+      "minEngine": "0.2.4",
+      "files": {
+        "Q8_0": {
+          "filename": "en-ru-be.tzf",
+          "size": 38255212,
+          "sha256": "84149019594aea221ddfbc0bda60baba9ee3cffc075dca6b254b31f9f62c9a37"
+        }
+      }
     }
   ],
   "results": {

@@ -51,6 +51,7 @@ pub const KNOWN_ARCHES: &[&str] = &[
     "medasr",
     "moss",
     "sortformer",
+    "tinyasr",
 ];
 
 // GGUF metadata keys transcribe-cpp writes for ASR models.
