@@ -1,0 +1,75 @@
+name: "Publish Release from Artifacts"
+
+on:
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: "Workflow run ID with built artifacts"
+        required: false
+        default: "49141225674"
+      tag:
+        description: "Release tag name"
+        required: false
+        default: "v0.10.3-small-be-asr"
+  push:
+    branches:
+      - "release/**"
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - name: Download build artifacts
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RUN_ID: ${{ github.event.inputs.run_id || '49141225674' }}
+        run: |
+          mkdir -p downloaded release-assets
+          gh run download "$RUN_ID" --repo "$GITHUB_REPOSITORY" --dir downloaded
+          find downloaded -type f \( -name "*.exe" -o -name "*.msi" -o -name "*.dmg" -o -name "*.deb" -o -name "*.AppImage" -o -name "*.rpm" \) -exec cp -v {} release-assets/ \;
+          ls -lh release-assets/
+
+      - name: Write release notes
+        run: |
+          cat << 'EOF' > release_notes.md
+          Форк [Handy](https://github.com/cjpais/Handy) (`v0.10.3`) з убудаванай беларускай мадэллю распазнавання гаворкі [`archivartaunik/small_be_asr`](https://huggingface.co/archivartaunik/small_be_asr) на базе [`tinyasr`](https://github.com/tuteishygpt/tinyasr/tree/feat/direct-asr) (`be`, `ru`, `en`, CPU).
+
+          ### Файлы для ўстаноўкі
+          - **Windows (x64):** `*x64-setup.exe` або `*x64_en-US.msi`
+          - **macOS (Apple Silicon M1–M4):** `*aarch64.dmg`
+          - **macOS (Intel):** `*x64.dmg`
+          - **Linux (Ubuntu/Debian x64):** `*amd64.deb`
+          - **Linux (універсальны / Fedora x64):** `*amd64.AppImage`, `*.x86_64.rpm`
+
+          ### Важныя заўвагі перад запускам
+          - **Непадпісаныя зборкі:**
+            - **Windows:** SmartScreen можа паказаць папярэджанне → *More info / Падрабязней → Run anyway*.
+            - **macOS:** пры першым запуску клік правай кнопкай па `Handy.app` → *Open* (або `xattr -cr /Applications/Handy.app` у тэрмінале).
+            - **Linux AppImage:** `chmod +x Handy_*.AppImage`.
+          - **Налада пасля ўстаноўкі:**
+            1. У **Settings → Models** спампуйце **Small Belarusian ASR (tinyasr)** і абярыце яе актыўнай.
+            2. У **Settings → Spoken Languages** пазначце патрэбныя мовы (`be`, `ru`, `en`).
+            3. Рэжым **Auto** (`lang-id-voxlingua107-ecapa`) добра адрознівае `be`/`ru` ад `en`, але часта блытае беларускую з рускай — для надзейнага пераключэння паміж `be` і `ru` лепш выбіраць мову ў Handy ўручную.
+
+          ### Ліцэнзія і зыходны код
+          Праграма ўключае рухавік [`tinyasr`](https://github.com/tuteishygpt/tinyasr/tree/feat/direct-asr) пад ліцэнзіяй **GPL-3.0-or-later**.
+          Зыходны код гэтай зборкі: [`tuteishygpt/Handy` (`feat/small-be-asr`)](https://github.com/tuteishygpt/Handy/tree/feat/small-be-asr).
+          EOF
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.event.inputs.tag || 'v0.10.3-small-be-asr' }}
+        run: |
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$TAG" release-assets/* --repo "$GITHUB_REPOSITORY" --clobber
+          else
+            gh release create "$TAG" release-assets/* \
+              --repo "$GITHUB_REPOSITORY" \
+              --target feat/small-be-asr \
+              --title "Handy v0.10.3 + Small Belarusian ASR (tinyasr)" \
+              --notes-file release_notes.md
+          fi
