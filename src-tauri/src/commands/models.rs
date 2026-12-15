@@ -1,4 +1,6 @@
-use crate::managers::model::{ModelInfo, ModelManager, RetiredModel, LANGUAGE_DETECTOR_ID};
+use crate::managers::model::{
+    HfModelVersion, ModelInfo, ModelManager, RetiredModel, LANGUAGE_DETECTOR_ID,
+};
 use crate::managers::transcription::{ModelStateEvent, TranscriptionManager};
 use crate::notices::{self, NoticeSource};
 use crate::settings::{get_settings, write_settings, ModelUnloadTimeout};
@@ -260,5 +262,49 @@ pub async fn cancel_download(
 ) -> Result<(), String> {
     model_manager
         .cancel_download(&model_id)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn list_hf_tzf_versions(
+    model_manager: State<'_, Arc<ModelManager>>,
+    repo_id: Option<String>,
+) -> Result<Vec<HfModelVersion>, String> {
+    let repo = repo_id
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "archivartaunik/small_be_asr".to_string());
+    model_manager
+        .list_hf_tzf_versions(&repo)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn prepare_hf_tzf_version(
+    app_handle: AppHandle,
+    model_manager: State<'_, Arc<ModelManager>>,
+    transcription_manager: State<'_, Arc<TranscriptionManager>>,
+    version: HfModelVersion,
+    force_update: bool,
+) -> Result<String, String> {
+    if force_update {
+        let settings = get_settings(&app_handle);
+        let active_loaded = transcription_manager.get_current_model();
+        if settings.selected_model == version.id
+            || active_loaded.as_deref() == Some(version.id.as_str())
+        {
+            transcription_manager.ensure_model_unlocked()?;
+            let tm = Arc::clone(&transcription_manager);
+            tauri::async_runtime::spawn_blocking(move || tm.unload_model())
+                .await
+                .map_err(|e| format!("Failed to unload model: {}", e))?
+                .map_err(|e| format!("Failed to unload model: {}", e))?;
+        }
+    }
+
+    model_manager
+        .prepare_hf_tzf_version(&version, force_update)
         .map_err(|e| e.to_string())
 }

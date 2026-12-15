@@ -68,7 +68,9 @@ export const useModelEntries = () => {
       rankOf: (e) => {
         const r = e.model && rank.get(e.model.id);
         if (r != null) return r;
-        if (!e.model) return 10_000;
+        if (!e.model) {
+          return e.id.startsWith("archivartaunik/small_be_asr") ? 50 : 10_000;
+        }
         return (
           1000 +
           grading.missing(e.model).length * 100 +
@@ -93,10 +95,17 @@ export const useModelEntries = () => {
       );
     const rest = entries.filter((e) => !onDisk(e));
     const curated = rest.filter((e) => e.kind === "curated").sort(byFit);
+    const hasMissingLanguage = (e: Entry) =>
+      e.model
+        ? facts.missing(e.model).length > 0
+        : e.languages.length > 0 &&
+          facts.langs.some(
+            (l) => !e.languages.includes(l.split(/[-_]/)[0].toLowerCase()),
+          );
     return {
       yours,
-      fits: curated.filter((e) => !facts.missing(e.model).length),
-      partial: curated.filter((e) => facts.missing(e.model).length > 0),
+      fits: curated.filter((e) => !hasMissingLanguage(e)),
+      partial: curated.filter((e) => hasMissingLanguage(e)),
       untested: rest.filter((e) => e.kind !== "curated").sort(byFit),
     };
   }, [entries, infos, current, facts]);

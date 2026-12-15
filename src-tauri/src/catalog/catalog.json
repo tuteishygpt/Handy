@@ -4364,7 +4364,7 @@
       "name": "Small Belarusian ASR (tinyasr)",
       "description": "Compact and fast Belarusian, Russian, and English model (Zipformer2 RNN-T, CPU)",
       "repository": "archivartaunik/small_be_asr",
-      "revision": "9fa0387f54680217f50aa7c74e704b37b3a7045f",
+      "revision": "main",
       "previousRevisions": [],
       "license": "gpl-3.0",
       "family": "tinyasr",
@@ -4384,7 +4384,7 @@
         "Q8_0": {
           "filename": "en-ru-be.tzf",
           "size": 38255212,
-          "sha256": "84149019594aea221ddfbc0bda60baba9ee3cffc075dca6b254b31f9f62c9a37"
+          "sha256": "44c1c197ee46bd7fea45aa334dd42a3a89c4aed5f18e7aedbddfd68eb420b579"
         }
       }
     }

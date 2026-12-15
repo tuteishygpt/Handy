@@ -408,6 +408,76 @@ fn hf_cached_paths_in(
         .collect()
 }
 
+/// Whether `model_id` targets a pinned HF revision (`"{repo}@{rev}/{file}"`)
+/// rather than the default/branch entry (`"{repo}/{file}"`).
+fn is_pinned_hf_version_id(model_id: &str) -> bool {
+    model_id
+        .rsplit_once('/')
+        .is_some_and(|(repo_part, _)| repo_part.contains('@'))
+}
+
+/// Snapshot paths matching `revision` (or `refs/<revision>`) strictly, with no
+/// fallback to `main` or unrelated snapshots. Used for pinned version entries
+/// so multiple versions of the same filename never collide.
+fn hf_exact_snapshot_paths(caches: &[Cache], repo_id: &str, revision: &str) -> Vec<PathBuf> {
+    let mut snapshots = Vec::new();
+    for cache in caches {
+        let repo_dir = cache
+            .path()
+            .join(Repo::new(repo_id.to_string(), RepoType::Model).folder_name());
+        let root = repo_dir.join("snapshots");
+        let refs = repo_dir.join("refs");
+        let pin = fs::read_to_string(refs.join(revision))
+            .ok()
+            .map(|s| s.trim().to_string());
+
+        let mut candidates = vec![root.join(revision)];
+        if let Some(pin) = pin {
+            candidates.push(root.join(pin));
+        }
+        // Also match snapshots whose folder name starts with a short revision prefix
+        // if `revision` itself is abbreviated, though callers normally store full SHAs.
+        for path in candidates {
+            if path.is_dir() && !snapshots.contains(&path) {
+                snapshots.push(path);
+            }
+        }
+    }
+    snapshots
+}
+
+fn hf_exact_cached_paths_in(
+    caches: &[Cache],
+    repo_id: &str,
+    revision: &str,
+    filename: &str,
+) -> Vec<PathBuf> {
+    hf_exact_snapshot_paths(caches, repo_id, revision)
+        .into_iter()
+        .map(|snapshot| snapshot.join(filename))
+        .filter(|path| path.is_file() || path.is_symlink())
+        .collect()
+}
+
+fn hf_exact_cached_path(repo_id: &str, revision: &str, filename: &str) -> Option<PathBuf> {
+    hf_exact_cached_paths_in(&hf_caches(), repo_id, revision, filename)
+        .into_iter()
+        .find(|path| path.is_file())
+}
+
+fn hf_cached_path_for_model(
+    model_id: &str,
+    repo_id: &str,
+    revision: &str,
+    filename: &str,
+) -> Option<PathBuf> {
+    if is_pinned_hf_version_id(model_id) {
+        hf_exact_cached_path(repo_id, revision, filename)
+    } else {
+        hf_cached_path(repo_id, revision, filename)
+    }
+}
+
 /// The `models--org--name` dir a cached file lives in.
 fn hf_repo_dir(cached_file: &Path) -> Option<PathBuf> {
     cached_file
@@ -864,6 +934,23 @@ pub struct RetiredModel {
     pub replacement_repo: String,
 }
 
+/// A selectable `.tzf` model version discovered from a Hugging Face repository.
+#[derive(Debug, Clone, Serialize, Deserialize, Type)]
+pub struct HfModelVersion {
+    pub id: String,
+    pub repo_id: String,
+    pub filename: String,
+    pub revision: String,
+    pub label: String,
+    pub commit_title: Option<String>,
+    pub date: Option<String>,
+    pub size_mb: u64,
+    pub sha256: Option<String>,
+    pub is_latest: bool,
+    pub is_downloaded: bool,
+    pub is_update_available: bool,
+}
+
 pub struct ModelManager {
     app_handle: AppHandle,
     models_dir: PathBuf,
@@ -1069,8 +1156,16 @@ impl ModelManager {
             warn!("Failed to discover custom models: {}", e);
         }
 
-        // Auto-discover transcribe-cpp GGUF models already in the shared HF cache.
+        // Auto-discover transcribe-cpp GGUF and tinyasr `.tzf` models already in the shared HF cache.
         Self::discover_hf_cache_models(&mut available_models);
+
+        // If the user previously selected a pinned HF `.tzf` version (`repo@rev/file`)
+        // and `refs/main` did not exist yet, ensure that exact snapshot stays registered.
+        let selected_model = get_settings(app_handle).selected_model;
+        if is_pinned_hf_version_id(&selected_model) && !available_models.contains_key(&selected_model)
+        {
+            Self::restore_pinned_hf_tzf_selection(&selected_model, &mut available_models);
+        }
 
         let manager = Self {
             app_handle: app_handle.clone(),
@@ -1321,6 +1416,19 @@ impl ModelManager {
 
         for model in models.values_mut() {
             if let ModelSource::HuggingFace { repo_id, revision } = &model.source {
+                if is_pinned_hf_version_id(&model.id) {
+                    model.is_downloaded =
+                        hf_exact_cached_path(repo_id, revision, &model.filename).is_some();
+                    model.is_downloading = false;
+                    model.partial_size = 0;
+                    if !model.is_downloaded
+                        && !downloading_ids.contains(&model.id)
+                        && Self::disappears_when_missing(model)
+                    {
+                        vanished_models.push(model.id.clone());
+                    }
+                    continue;
+                }
                 // A models-dir copy counts too: mirror-fallback downloads land
                 // there, and it makes manual drop-ins of catalog files work.
                 let local_path = self.models_dir.join(&model.filename);
@@ -1385,6 +1493,7 @@ impl ModelManager {
     /// files. Catalog defaults remain so the UI can offer them for download.
     fn disappears_when_missing(model: &ModelInfo) -> bool {
         model.is_custom
+            || is_pinned_hf_version_id(&model.id)
             || match &model.source {
                 ModelSource::HuggingFace { repo_id, .. } => {
                     Self::is_catalog_alternate_quant(repo_id, &model.filename)
@@ -1411,6 +1520,15 @@ impl ModelManager {
         Self::delete_hf_cache_file_in(&hf_caches(), repo_id, revision, filename)
     }
 
+    fn delete_hf_cache_file_exact(
+        repo_id: &str,
+        revision: &str,
+        filename: &str,
+    ) -> std::io::Result<bool> {
+        let pointers = hf_exact_cached_paths_in(&hf_caches(), repo_id, revision, filename);
+        Self::delete_hf_cache_pointers(pointers)
+    }
+
     /// Remove every cached copy of this filename and its unshared blobs.
     /// Leave the repo's other files and empty directories alone.
     fn delete_hf_cache_file_in(
@@ -1420,6 +1538,10 @@ impl ModelManager {
         filename: &str,
     ) -> std::io::Result<bool> {
         let pointers = hf_cached_paths_in(caches, repo_id, revision, filename);
+        Self::delete_hf_cache_pointers(pointers)
+    }
+
+    fn delete_hf_cache_pointers(pointers: Vec<PathBuf>) -> std::io::Result<bool> {
         let deleting: HashSet<PathBuf> = pointers.iter().cloned().collect();
 
         let mut deleted = false;
@@ -1550,15 +1672,17 @@ impl ModelManager {
                 continue;
             }
 
-            // Only process Whisper-family model files: legacy GGML `.bin` or
-            // GGUF `.gguf` (both load through transcribe-cpp). Anything else —
-            // including `.partial` downloads like "model.bin.partial" — is
-            // skipped, since it ends in neither extension. The model ID is the
-            // filename with its extension removed.
-            let (model_id, is_gguf) = if let Some(stem) = filename.strip_suffix(".bin") {
-                (stem.to_string(), false)
+            // Only process supported model files: legacy GGML `.bin`, GGUF `.gguf`
+            // (both load through transcribe-cpp), or `.tzf` (tinyasr). Anything else
+            // — including `.partial` downloads like "model.bin.partial" — is
+            // skipped, since it ends in none of those extensions. The model ID is
+            // the filename with its extension removed.
+            let (model_id, is_gguf, is_tzf) = if let Some(stem) = filename.strip_suffix(".bin") {
+                (stem.to_string(), false, false)
             } else if let Some(stem) = filename.strip_suffix(".gguf") {
-                (stem.to_string(), true)
+                (stem.to_string(), true, false)
+            } else if let Some(stem) = filename.strip_suffix(".tzf") {
+                (stem.to_string(), false, true)
             } else {
                 continue;
             };
@@ -1627,13 +1751,29 @@ impl ModelManager {
             // model surfaces streaming / translation / languages just like a
             // Handy-downloaded one. Legacy `.bin` files have no GGUF header, so
             // they stay "unknown" until transcribe-cpp reconciles them at load.
-            let probe = if is_gguf {
-                GgufHeaderProber.probe_file(&path)
+            // `.tzf` models run on tinyasr with fixed `be`/`ru`/`en` languages.
+            let (caps, display_name) = if is_tzf {
+                (
+                    LocalCaps {
+                        supported_languages: vec!["be".into(), "ru".into(), "en".into()],
+                        supports_language_selection: true,
+                        supports_translation: false,
+                        supports_streaming: false,
+                        supports_language_detection: false,
+                    },
+                    fallback_display_name,
+                )
             } else {
-                CapabilityProbe::default()
+                let probe = if is_gguf {
+                    GgufHeaderProber.probe_file(&path)
+                } else {
+                    CapabilityProbe::default()
+                };
+                (
+                    local_caps(&probe),
+                    probed_display_name(&probe).unwrap_or(fallback_display_name),
+                )
             };
-            let caps = local_caps(&probe);
-            let display_name = probed_display_name(&probe).unwrap_or(fallback_display_name);
 
             info!(
                 "Discovered custom transcribe-cpp model: {} ({}, {} MB, streaming={})",
@@ -1729,7 +1869,73 @@ impl ModelManager {
 
                 for file in files.flatten() {
                     let fname = file.file_name().to_string_lossy().to_string();
-                    if !fname.ends_with(".gguf") || !file.path().is_file() {
+                    let is_tzf = fname.ends_with(".tzf");
+                    if (!fname.ends_with(".gguf") && !is_tzf) || !file.path().is_file() {
+                        continue;
+                    }
+                    if is_tzf {
+                        let main_commit = fs::read_to_string(
+                            cache_root
+                                .join(Repo::new(repo_id.clone(), RepoType::Model).folder_name())
+                                .join("refs")
+                                .join("main"),
+                        )
+                        .ok()
+                        .map(|s| s.trim().to_string());
+                        let is_main_snapshot = main_commit.as_deref() == Some(revision);
+                        let is_default_catalog_pair = known_hf.contains(&(repo_id.clone(), fname.clone()));
+                        if is_default_catalog_pair && (is_main_snapshot || main_commit.is_none()) {
+                            continue;
+                        }
+                        let short_rev = &revision[..revision.len().min(8)];
+                        let tzf_id = if is_default_catalog_pair {
+                            format!("{repo_id}@{short_rev}/{fname}")
+                        } else if is_main_snapshot || main_commit.is_none() {
+                            format!("{repo_id}/{fname}")
+                        } else {
+                            format!("{repo_id}@{short_rev}/{fname}")
+                        };
+                        if available_models.contains_key(&tzf_id) {
+                            continue;
+                        }
+                        let size_mb = file
+                            .path()
+                            .metadata()
+                            .map(|m| m.len() / (1024 * 1024))
+                            .unwrap_or(0);
+                        let stem = fname.trim_end_matches(".tzf");
+                        let display = if is_default_catalog_pair {
+                            format!("Small Belarusian ASR ({short_rev})")
+                        } else {
+                            format!("Small Belarusian ASR ({stem})")
+                        };
+                        info!("Discovered HF cache tinyasr model: {} ({})", tzf_id, repo_id);
+                        available_models.insert(
+                            tzf_id.clone(),
+                            ModelInfo {
+                                id: tzf_id,
+                                name: display,
+                                description: format!("TinyASR model from {}", repo_id),
+                                filename: fname,
+                                source: ModelSource::HuggingFace {
+                                    repo_id: repo_id.clone(),
+                                    revision: revision.to_string(),
+                                },
+                                size_mb,
+                                is_downloaded: true,
+                                is_downloading: false,
+                                partial_size: 0,
+                                accuracy_score: 0.0,
+                                speed_score: 0.0,
+                                supports_translation: false,
+                                is_recommended: false,
+                                supported_languages: vec!["be".into(), "ru".into(), "en".into()],
+                                supports_language_selection: true,
+                                is_custom: false,
+                                supports_streaming: false,
+                                supports_language_detection: false,
+                            },
+                        );
                         continue;
                     }
                     if known_hf.contains(&(repo_id.clone(), fname.clone())) {
@@ -1825,8 +2031,9 @@ impl ModelManager {
 
         // Already in the shared cache (possibly from another tool), or dropped
         // into the models dir (mirror fallback / manual install)?
-        let model_present = hf_cached_path(&repo_id, &revision, &filename).is_some()
-            || self.models_dir.join(&filename).exists();
+        let model_present = hf_cached_path_for_model(&model_id, &repo_id, &revision, &filename)
+            .is_some()
+            || (!is_pinned_hf_version_id(&model_id) && self.models_dir.join(&filename).exists());
         let detector = self.missing_detector_for(model_info);
         if model_present && detector.is_none() {
             self.update_download_status()?;
@@ -2382,26 +2589,25 @@ impl ModelManager {
         debug!("ModelManager: Found model info: {:?}", model_info);
 
         if let ModelSource::HuggingFace { repo_id, revision } = &model_info.source {
-            // Only this entry's own file, every cached copy of it. Other
-            // quants of the repo are separate entries: deleting the Q8_0
-            // default must not take a user's Q5_K_M with it. Per product
-            // decision this hard-removes from every HF cache, including one
-            // shared with other apps. A file that can't be removed (in use on
-            // Windows, permissions) fails the delete so the UI says so; copies
-            // removed before it stay removed, and the entry keeps reading as
-            // downloaded while any copy remains.
-            let mut deleted = Self::delete_hf_cache_file(repo_id, revision, &model_info.filename)?;
+            let is_pinned = is_pinned_hf_version_id(model_id);
+            let mut deleted = if is_pinned {
+                Self::delete_hf_cache_file_exact(repo_id, revision, &model_info.filename)?
+            } else {
+                Self::delete_hf_cache_file(repo_id, revision, &model_info.filename)?
+            };
             // Also remove a models-dir copy (mirror fallback / manual drop-in)
-            // and any resumable partial next to it.
-            for path in [
-                self.models_dir.join(&model_info.filename),
-                self.models_dir
-                    .join(format!("{}.partial", &model_info.filename)),
-            ] {
-                if path.exists() {
-                    info!("Deleting model file at: {:?}", path);
-                    fs::remove_file(&path)?;
-                    deleted = true;
+            // and any resumable partial next to it for non-pinned entries.
+            if !is_pinned {
+                for path in [
+                    self.models_dir.join(&model_info.filename),
+                    self.models_dir
+                        .join(format!("{}.partial", &model_info.filename)),
+                ] {
+                    if path.exists() {
+                        info!("Deleting model file at: {:?}", path);
+                        fs::remove_file(&path)?;
+                        deleted = true;
+                    }
                 }
             }
             // Files already missing (e.g. removed outside Handy) is not a failure —
@@ -2413,8 +2619,8 @@ impl ModelManager {
                     model_id
                 );
             }
-            // Alternate quants exist only while their files are on disk.
-            if Self::is_catalog_alternate_quant(repo_id, &model_info.filename) {
+            // Alternate quants and pinned HF versions exist only while their files are on disk.
+            if is_pinned || Self::is_catalog_alternate_quant(repo_id, &model_info.filename) {
                 self.available_models.lock().unwrap().remove(model_id);
             }
             self.update_download_status()?;
@@ -2525,22 +2731,26 @@ impl ModelManager {
         }
 
         if let ModelSource::HuggingFace { repo_id, revision } = &model_info.source {
-            if let Some(path) = hf_cached_path(repo_id, revision, &model_info.filename) {
+            if let Some(path) =
+                hf_cached_path_for_model(model_id, repo_id, revision, &model_info.filename)
+            {
                 return Ok(path);
             }
-            // Mirror-fallback download or manual drop-in in the models dir.
-            // The complete file only ever appears after verification, so a
-            // stale `.partial` alongside it is leftover noise, not a veto —
-            // clear it rather than declaring the model missing.
-            let local_path = self.models_dir.join(&model_info.filename);
-            if local_path.exists() {
-                let partial_path = self
-                    .models_dir
-                    .join(format!("{}.partial", &model_info.filename));
-                if partial_path.exists() {
-                    let _ = fs::remove_file(&partial_path);
+            if !is_pinned_hf_version_id(model_id) {
+                // Mirror-fallback download or manual drop-in in the models dir.
+                // The complete file only ever appears after verification, so a
+                // stale `.partial` alongside it is leftover noise, not a veto —
+                // clear it rather than declaring the model missing.
+                let local_path = self.models_dir.join(&model_info.filename);
+                if local_path.exists() {
+                    let partial_path = self
+                        .models_dir
+                        .join(format!("{}.partial", &model_info.filename));
+                    if partial_path.exists() {
+                        let _ = fs::remove_file(&partial_path);
+                    }
+                    return Ok(local_path);
                 }
-                return Ok(local_path);
             }
             self.mark_model_unavailable(model_id);
             return Err(anyhow::anyhow!(
@@ -2609,6 +2819,449 @@ impl ModelManager {
 
         info!("Download cancellation initiated for: {}", model_id);
         Ok(())
+    }
+
+    /// Fetch available `.tzf` model versions (current `main` files, tags, and
+    /// historical commits that changed `.tzf` files) from a Hugging Face repo.
+    pub async fn list_hf_tzf_versions(&self, repo_id: &str) -> Result<Vec<HfModelVersion>> {
+        let repo_id = repo_id.trim();
+        let Some((owner, name)) = repo_id.split_once('/') else {
+            return Err(anyhow::anyhow!("Invalid Hugging Face repository: {}", repo_id));
+        };
+        if owner.is_empty()
+            || name.is_empty()
+            || name.contains('/')
+            || repo_id.contains("..")
+            || repo_id.contains('?')
+        {
+            return Err(anyhow::anyhow!("Invalid Hugging Face repository: {}", repo_id));
+        }
+
+        #[derive(Deserialize)]
+        struct HfLfsInfo {
+            oid: String,
+        }
+
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct HfLastCommit {
+            id: String,
+            title: Option<String>,
+            date: Option<String>,
+        }
+
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct HfTreeEntry {
+            #[serde(rename = "type")]
+            entry_type: String,
+            path: String,
+            size: Option<u64>,
+            lfs: Option<HfLfsInfo>,
+            last_commit: Option<HfLastCommit>,
+        }
+
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct HfRef {
+            name: String,
+            target_commit: String,
+        }
+
+        #[derive(Deserialize)]
+        struct HfRefsResponse {
+            #[serde(default)]
+            tags: Vec<HfRef>,
+        }
+
+        #[derive(Deserialize)]
+        struct HfCommit {
+            id: String,
+            title: String,
+            date: String,
+        }
+
+        #[derive(Deserialize)]
+        struct HfPathInfo {
+            path: String,
+            size: Option<u64>,
+            lfs: Option<HfLfsInfo>,
+        }
+
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(15))
+            .build()?;
+
+        let tree_url = format!(
+            "https://huggingface.co/api/models/{}/tree/main?expand=true",
+            repo_id
+        );
+        let refs_url = format!("https://huggingface.co/api/models/{}/refs", repo_id);
+        let commits_url = format!(
+            "https://huggingface.co/api/models/{}/commits/main",
+            repo_id
+        );
+
+        let (tree_resp, refs_resp, commits_resp) = tokio::join!(
+            client.get(&tree_url).send(),
+            client.get(&refs_url).send(),
+            client.get(&commits_url).send()
+        );
+
+        let tree_entries: Vec<HfTreeEntry> = tree_resp?
+            .error_for_status()?
+            .json()
+            .await?;
+
+        let tags: Vec<HfRef> = match refs_resp {
+            Ok(resp) if resp.status().is_success() => resp
+                .json::<HfRefsResponse>()
+                .await
+                .map(|r| r.tags)
+                .unwrap_or_default(),
+            _ => Vec::new(),
+        };
+
+        let commits: Vec<HfCommit> = match commits_resp {
+            Ok(resp) if resp.status().is_success() => resp.json().await.unwrap_or_default(),
+            _ => Vec::new(),
+        };
+
+        let mut versions = Vec::new();
+        let mut tzf_filenames: Vec<String> = Vec::new();
+
+        for entry in tree_entries
+            .into_iter()
+            .filter(|e| e.entry_type == "file" && !e.path.contains('/') && e.path.ends_with(".tzf"))
+        {
+            let filename = entry.path;
+            tzf_filenames.push(filename.clone());
+            let remote_sha = entry.lfs.map(|l| l.oid);
+            let id = format!("{}/{}", repo_id, filename);
+
+            let local_file = hf_cached_path(repo_id, "main", &filename).or_else(|| {
+                let p = self.models_dir.join(&filename);
+                p.is_file().then_some(p)
+            });
+
+            let (is_downloaded, is_update_available) = match (local_file, remote_sha.as_deref()) {
+                (Some(path), Some(expected)) => {
+                    let expected = expected.to_string();
+                    let matches = tokio::task::spawn_blocking(move || {
+                        Self::compute_sha256(&path).map(|actual| actual == expected)
+                    })
+                    .await
+                    .ok()
+                    .and_then(|r| r.ok())
+                    .unwrap_or(true);
+                    (true, !matches)
+                }
+                (Some(_), None) => (true, false),
+                (None, _) => (false, false),
+            };
+
+            let label = if filename == "en-ru-be.tzf" {
+                "Latest (main)".to_string()
+            } else {
+                format!("{} (main)", filename)
+            };
+
+            versions.push(HfModelVersion {
+                id,
+                repo_id: repo_id.to_string(),
+                filename,
+                revision: "main".to_string(),
+                label,
+                commit_title: entry
+                    .last_commit
+                    .as_ref()
+                    .and_then(|c| c.title.clone())
+                    .or_else(|| {
+                        entry
+                            .last_commit
+                            .as_ref()
+                            .map(|c| c.id.chars().take(8).collect())
+                    }),
+                date: entry.last_commit.and_then(|c| c.date),
+                size_mb: entry.size.unwrap_or(0) / (1024 * 1024),
+                sha256: remote_sha,
+                is_latest: true,
+                is_downloaded,
+                is_update_available,
+            });
+        }
+
+        if tzf_filenames.is_empty() {
+            return Ok(versions);
+        }
+
+        // Inspect tags and recent commits (up to 12) for `.tzf` file blobs so
+        // users can also pick specific historical or tagged versions.
+        let path_body = serde_json::json!({ "paths": &tzf_filenames });
+
+        let tag_fetches = tags.iter().map(|tag| {
+            let url = format!(
+                "https://huggingface.co/api/models/{}/paths-info/{}",
+                repo_id, tag.name
+            );
+            let client = client.clone();
+            let body = path_body.clone();
+            async move {
+                let infos: Vec<HfPathInfo> = match client.post(&url).json(&body).send().await {
+                    Ok(r) if r.status().is_success() => r.json().await.unwrap_or_default(),
+                    _ => Vec::new(),
+                };
+                (tag.name.clone(), tag.target_commit.clone(), infos)
+            }
+        });
+
+        let recent_commits: Vec<&HfCommit> = commits.iter().take(12).collect();
+        let commit_fetches = recent_commits.iter().map(|commit| {
+            let url = format!(
+                "https://huggingface.co/api/models/{}/paths-info/{}",
+                repo_id, commit.id
+            );
+            let client = client.clone();
+            let body = path_body.clone();
+            async move {
+                let infos: Vec<HfPathInfo> = match client.post(&url).json(&body).send().await {
+                    Ok(r) if r.status().is_success() => r.json().await.unwrap_or_default(),
+                    _ => Vec::new(),
+                };
+                (commit.id.clone(), commit.title.clone(), commit.date.clone(), infos)
+            }
+        });
+
+        let (tag_results, commit_results) = tokio::join!(
+            futures_util::future::join_all(tag_fetches),
+            futures_util::future::join_all(commit_fetches)
+        );
+
+        let mut seen_blobs: HashSet<(String, String)> = HashSet::new();
+
+        for (tag_name, _target_commit, infos) in tag_results {
+            for info in infos {
+                let Some(sha) = info.lfs.map(|l| l.oid) else {
+                    continue;
+                };
+                seen_blobs.insert((info.path.clone(), sha.clone()));
+                let id = format!("{}@{}/{}", repo_id, tag_name, info.path);
+                let is_downloaded = hf_exact_cached_path(repo_id, &tag_name, &info.path).is_some();
+                versions.push(HfModelVersion {
+                    id,
+                    repo_id: repo_id.to_string(),
+                    filename: info.path.clone(),
+                    revision: tag_name.clone(),
+                    label: format!("{} ({})", tag_name, info.path),
+                    commit_title: Some(format!("Tag {}", tag_name)),
+                    date: None,
+                    size_mb: info.size.unwrap_or(0) / (1024 * 1024),
+                    sha256: Some(sha),
+                    is_latest: false,
+                    is_downloaded,
+                    is_update_available: false,
+                });
+            }
+        }
+
+        // Walk commits oldest-to-newest so each unique blob is attributed to
+        // the commit that introduced it rather than later README/doc commits.
+        let mut historical = Vec::new();
+        for (commit_id, title, date, infos) in commit_results.into_iter().rev() {
+            for info in infos {
+                let Some(sha) = info.lfs.map(|l| l.oid) else {
+                    continue;
+                };
+                if !seen_blobs.insert((info.path.clone(), sha.clone())) {
+                    continue;
+                }
+                let short_rev: String = commit_id.chars().take(8).collect();
+                let id = format!("{}@{}/{}", repo_id, short_rev, info.path);
+                let is_downloaded =
+                    hf_exact_cached_path(repo_id, &commit_id, &info.path).is_some();
+                historical.push(HfModelVersion {
+                    id,
+                    repo_id: repo_id.to_string(),
+                    filename: info.path.clone(),
+                    revision: commit_id.clone(),
+                    label: format!("{} ({})", short_rev, info.path),
+                    commit_title: Some(title.clone()),
+                    date: Some(date.clone()),
+                    size_mb: info.size.unwrap_or(0) / (1024 * 1024),
+                    sha256: Some(sha),
+                    is_latest: false,
+                    is_downloaded,
+                    is_update_available: false,
+                });
+            }
+        }
+        historical.reverse();
+        versions.extend(historical);
+
+        Ok(versions)
+    }
+
+    /// Register a discovered Hugging Face `.tzf` version in the model registry
+    /// and optionally clear any existing on-disk copy when updating `main`.
+    pub fn prepare_hf_tzf_version(
+        &self,
+        version: &HfModelVersion,
+        force_update: bool,
+    ) -> Result<String> {
+        let model_id = version.id.clone();
+
+        if force_update {
+            let is_pinned = is_pinned_hf_version_id(&model_id);
+            if is_pinned {
+                Self::delete_hf_cache_file_exact(
+                    &version.repo_id,
+                    &version.revision,
+                    &version.filename,
+                )?;
+            } else {
+                Self::delete_hf_cache_file(&version.repo_id, &version.revision, &version.filename)?;
+                for path in [
+                    self.models_dir.join(&version.filename),
+                    self.models_dir
+                        .join(format!("{}.partial", &version.filename)),
+                ] {
+                    let _ = remove_file_if_present(&path)?;
+                }
+            }
+        }
+
+        let display_name = if model_id == "archivartaunik/small_be_asr/en-ru-be.tzf" {
+            "Small Belarusian ASR (tinyasr)".to_string()
+        } else if version.is_latest {
+            format!(
+                "Small Belarusian ASR ({})",
+                version.filename.trim_end_matches(".tzf")
+            )
+        } else {
+            let short = version.revision.chars().take(8).collect::<String>();
+            format!("Small Belarusian ASR ({short})")
+        };
+
+        let description = version
+            .commit_title
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| {
+                "Compact and fast Belarusian, Russian, and English model (Zipformer2 RNN-T, CPU)"
+                    .to_string()
+            });
+
+        {
+            let mut models = self.available_models.lock().unwrap();
+            let entry = models.entry(model_id.clone()).or_insert_with(|| ModelInfo {
+                id: model_id.clone(),
+                name: display_name.clone(),
+                description: description.clone(),
+                filename: version.filename.clone(),
+                source: ModelSource::HuggingFace {
+                    repo_id: version.repo_id.clone(),
+                    revision: version.revision.clone(),
+                },
+                size_mb: version.size_mb,
+                is_downloaded: false,
+                is_downloading: false,
+                partial_size: 0,
+                accuracy_score: 0.0,
+                speed_score: 0.0,
+                supports_translation: false,
+                is_recommended: version.is_latest && version.filename == "en-ru-be.tzf",
+                supported_languages: vec!["be".into(), "ru".into(), "en".into()],
+                supports_language_selection: true,
+                is_custom: false,
+                supports_streaming: false,
+                supports_language_detection: false,
+            });
+            entry.name = display_name;
+            entry.description = description;
+            entry.filename = version.filename.clone();
+            entry.source = ModelSource::HuggingFace {
+                repo_id: version.repo_id.clone(),
+                revision: version.revision.clone(),
+            };
+            if version.size_mb > 0 {
+                entry.size_mb = version.size_mb;
+            }
+        }
+
+        self.update_download_status()?;
+        let _ = self.app_handle.emit("models-updated", ());
+        Ok(model_id)
+    }
+
+    /// Ensure a previously selected `repo@rev/file` `.tzf` entry stays registered
+    /// across restarts even when `refs/main` is absent.
+    fn restore_pinned_hf_tzf_selection(
+        selected_id: &str,
+        available_models: &mut HashMap<String, ModelInfo>,
+    ) {
+        let Some((repo_and_rev, filename)) = selected_id.rsplit_once('/') else {
+            return;
+        };
+        let Some((repo_id, rev_part)) = repo_and_rev.split_once('@') else {
+            return;
+        };
+        if !filename.ends_with(".tzf") {
+            return;
+        }
+        for cache in hf_caches() {
+            let repo_dir = cache
+                .path()
+                .join(Repo::new(repo_id.to_string(), RepoType::Model).folder_name());
+            let refs = repo_dir.join("refs");
+            let snapshots_dir = repo_dir.join("snapshots");
+            let exact_rev = fs::read_to_string(refs.join(rev_part))
+                .ok()
+                .map(|_| rev_part.to_string())
+                .or_else(|| {
+                    fs::read_dir(&snapshots_dir)
+                        .ok()?
+                        .flatten()
+                        .filter_map(|e| e.file_name().into_string().ok())
+                        .find(|name| name == rev_part || name.starts_with(rev_part))
+                });
+            let Some(revision) = exact_rev else {
+                continue;
+            };
+            if hf_exact_cached_path(repo_id, &revision, filename).is_none() {
+                continue;
+            }
+            let size_mb = hf_exact_cached_path(repo_id, &revision, filename)
+                .and_then(|p| p.metadata().ok())
+                .map(|m| m.len() / (1024 * 1024))
+                .unwrap_or(0);
+            available_models.insert(
+                selected_id.to_string(),
+                ModelInfo {
+                    id: selected_id.to_string(),
+                    name: format!("Small Belarusian ASR ({rev_part})"),
+                    description: format!("TinyASR model from {repo_id}"),
+                    filename: filename.to_string(),
+                    source: ModelSource::HuggingFace {
+                        repo_id: repo_id.to_string(),
+                        revision,
+                    },
+                    size_mb,
+                    is_downloaded: true,
+                    is_downloading: false,
+                    partial_size: 0,
+                    accuracy_score: 0.0,
+                    speed_score: 0.0,
+                    supports_translation: false,
+                    is_recommended: false,
+                    supported_languages: vec!["be".into(), "ru".into(), "en".into()],
+                    supports_language_selection: true,
+                    is_custom: false,
+                    supports_streaming: false,
+                    supports_language_detection: false,
+                },
+            );
+            return;
+        }
     }
 }
 
@@ -3121,6 +3774,44 @@ mod tests {
         assert!(!models.contains_key("readme"));
         assert!(!models.contains_key("download.bin"));
         assert!(!models.contains_key("some-directory"));
+    }
+
+    #[test]
+    fn test_discover_custom_tzf_models() {
+        let temp_dir = TempDir::new().unwrap();
+        let models_dir = temp_dir.path().to_path_buf();
+        fs::write(models_dir.join("be-custom-ep9.tzf"), b"tzf").unwrap();
+
+        let mut models = HashMap::new();
+        ModelManager::discover_custom_transcribe_models(&models_dir, &mut models).unwrap();
+        let info = models.get("be-custom-ep9").expect("custom .tzf discovered");
+        assert_eq!(info.filename, "be-custom-ep9.tzf");
+        assert!(info.is_custom);
+        assert!(info.supports_language_selection);
+        assert_eq!(info.supported_languages, vec!["be", "ru", "en"]);
+    }
+
+    #[test]
+    fn test_pinned_hf_version_exact_lookup_and_delete() {
+        let cache = TempDir::new().unwrap();
+        let repo = "archivartaunik/small_be_asr";
+        let rev_old = "ce60faa03e68bdc16813ffcc1b7fb05a0bde66f5";
+        let rev_new = "16fd3ca2ffefedf11843c554cb5452b14ad441c4";
+        let old_file = add_unreferenced_snapshot_file(cache.path(), repo, rev_old, "en-ru-be.tzf");
+        let new_file = add_unreferenced_snapshot_file(cache.path(), repo, rev_new, "en-ru-be.tzf");
+        let caches = vec![Cache::new(cache.path().to_path_buf())];
+
+        assert!(is_pinned_hf_version_id("archivartaunik/small_be_asr@ce60faa0/en-ru-be.tzf"));
+        assert!(!is_pinned_hf_version_id("archivartaunik/small_be_asr/en-ru-be.tzf"));
+
+        assert_eq!(
+            hf_exact_cached_paths_in(&caches, repo, rev_old, "en-ru-be.tzf"),
+            vec![old_file.clone()]
+        );
+        let pointers = hf_exact_cached_paths_in(&caches, repo, rev_old, "en-ru-be.tzf");
+        assert!(ModelManager::delete_hf_cache_pointers(pointers).unwrap());
+        assert!(!old_file.exists());
+        assert!(new_file.exists());
     }
 
     #[test]

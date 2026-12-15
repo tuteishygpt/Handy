@@ -804,6 +804,22 @@ async rescanLocalModels() : Promise<Result<null, string>> {
     else return { status: "error", error: e  as any };
 }
 },
+async listHfTzfVersions(repoId: string | null) : Promise<Result<HfModelVersion[], string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("list_hf_tzf_versions", { repoId }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+async prepareHfTzfVersion(version: HfModelVersion, forceUpdate: boolean) : Promise<Result<string, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("prepare_hf_tzf_version", { version, forceUpdate }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
 async updateMicrophoneMode(alwaysOn: boolean) : Promise<Result<null, string>> {
     try {
     return { status: "ok", data: await TAURI_INVOKE("update_microphone_mode", { alwaysOn }) };
@@ -1232,6 +1248,10 @@ export type HistoryUpdatePayload = { action: "added"; entry: HistoryEntry } | { 
 /**
  * Result of changing keyboard implementation
  */
+/**
+ * A selectable `.tzf` model version discovered from a Hugging Face repository.
+ */
+export type HfModelVersion = { id: string; repo_id: string; filename: string; revision: string; label: string; commit_title: string | null; date: string | null; size_mb: number; sha256: string | null; is_latest: boolean; is_downloaded: boolean; is_update_available: boolean }
 export type ImplementationChangeResult = { success: boolean; 
 /**
  * List of binding IDs that were reset to defaults due to incompatibility

@@ -4,13 +4,12 @@ on:
   workflow_dispatch:
     inputs:
       run_id:
-        description: "Workflow run ID with built artifacts"
+        description: "Workflow run ID with built artifacts (optional, defaults to latest successful feat/small-be-asr run)"
         required: false
-        default: "49141225674"
       tag:
         description: "Release tag name"
         required: false
-        default: "v0.10.3-small-be-asr"
+        default: "v0.10.4-small-be-asr"
   push:
     branches:
       - "release/**"
@@ -22,10 +21,37 @@ jobs:
       contents: write
       actions: read
     steps:
+      - name: Resolve run ID and release tag
+        id: meta
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          INPUT_RUN_ID: ${{ github.event.inputs.run_id }}
+          INPUT_TAG: ${{ github.event.inputs.tag }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          TAG="${INPUT_TAG}"
+          if [[ -z "$TAG" && "$REF_NAME" == release/* ]]; then
+            TAG="${REF_NAME#release/}"
+          fi
+          if [[ -z "$TAG" ]]; then
+            TAG="v0.10.4-small-be-asr"
+          fi
+          RUN_ID="${INPUT_RUN_ID}"
+          if [[ -z "$RUN_ID" ]]; then
+            RUN_ID=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow fork-build.yml --branch feat/small-be-asr --status success --limit 1 --json databaseId --jq '.[0].databaseId')
+          fi
+          if [[ -z "$RUN_ID" ]]; then
+            echo "No successful fork-build.yml run found" >&2
+            exit 1
+          fi
+          echo "Resolved TAG=$TAG RUN_ID=$RUN_ID"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "run_id=$RUN_ID" >> "$GITHUB_OUTPUT"
+
       - name: Download build artifacts
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          RUN_ID: ${{ github.event.inputs.run_id || '49141225674' }}
+          RUN_ID: ${{ steps.meta.outputs.run_id }}
         run: |
           mkdir -p downloaded release-assets
           gh run download "$RUN_ID" --repo "$GITHUB_REPOSITORY" --dir downloaded
@@ -35,7 +61,12 @@ jobs:
       - name: Write release notes
         run: |
           cat << 'EOF' > release_notes.md
-          Форк [Handy](https://github.com/cjpais/Handy) (`v0.10.3`) з убудаванай беларускай мадэллю распазнавання гаворкі [`archivartaunik/small_be_asr`](https://huggingface.co/archivartaunik/small_be_asr) на базе [`tinyasr`](https://github.com/tuteishygpt/tinyasr/tree/feat/direct-asr) (`be`, `ru`, `en`, CPU).
+          Форк [Handy](https://github.com/cjpais/Handy) (`v0.10.4`) з убудаванай беларускай мадэллю распазнавання гаворкі [`archivartaunik/small_be_asr`](https://huggingface.co/archivartaunik/small_be_asr) на базе [`tinyasr`](https://github.com/tuteishygpt/tinyasr/tree/feat/direct-asr) (`be`, `ru`, `en`, CPU).
+
+          ### Што новага ў гэтым рэлізе
+          - Абнаўленне мадэлі `en-ru-be.tzf` да `main` (`fleurs_v1 ep8`, `be/en/ru`) без жорсткай прывязкі да старога коміту.
+          - У **Settings → Models** з'явіўся выбар версій мадэлі непасрэдна з Hugging Face (можна абнавіцца да свежай версіі з `main`, выбраць папярэднія версіі/тэгі, пераключыцца на іншы рэпазіторый або дадаць лакальныя `.tzf` файлы ў папку `models/`).
+          - Мадэль `Small Belarusian ASR (tinyasr)` цяпер адразу бачная ў секцыі **For your languages** без пошуку.
 
           ### Файлы для ўстаноўкі
           - **Windows (x64):** `*x64-setup.exe` або `*x64_en-US.msi`
@@ -50,7 +81,7 @@ jobs:
             - **macOS:** пры першым запуску клік правай кнопкай па `Handy.app` → *Open* (або `xattr -cr /Applications/Handy.app` у тэрмінале).
             - **Linux AppImage:** `chmod +x Handy_*.AppImage`.
           - **Налада пасля ўстаноўкі:**
-            1. У **Settings → Models** спампуйце **Small Belarusian ASR (tinyasr)** і абярыце яе актыўнай.
+            1. У **Settings → Models** абярыце **Small Belarusian ASR (tinyasr)** (або патрэбную версію ў блоку **Belarusian ASR Versions (Hugging Face)**) і націсніце **Download and use**.
             2. У **Settings → Spoken Languages** пазначце патрэбныя мовы (`be`, `ru`, `en`).
             3. Рэжым **Auto** (`lang-id-voxlingua107-ecapa`) добра адрознівае `be`/`ru` ад `en`, але часта блытае беларускую з рускай — для надзейнага пераключэння паміж `be` і `ru` лепш выбіраць мову ў Handy ўручную.
 
@@ -62,7 +93,7 @@ jobs:
       - name: Create GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAG: ${{ github.event.inputs.tag || 'v0.10.3-small-be-asr' }}
+          TAG: ${{ steps.meta.outputs.tag }}
         run: |
           if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             gh release upload "$TAG" release-assets/* --repo "$GITHUB_REPOSITORY" --clobber
@@ -70,6 +101,6 @@ jobs:
             gh release create "$TAG" release-assets/* \
               --repo "$GITHUB_REPOSITORY" \
               --target feat/small-be-asr \
-              --title "Handy v0.10.3 + Small Belarusian ASR (tinyasr)" \
+              --title "Handy v0.10.4 + Small Belarusian ASR (tinyasr)" \
               --notes-file release_notes.md
           fi

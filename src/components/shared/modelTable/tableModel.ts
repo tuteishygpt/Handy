@@ -12,6 +12,9 @@ import type { TableModel } from "./context";
 export const isLegacyModel = (model: ModelInfo): boolean =>
   typeof model.source === "object" && "Url" in model.source;
 
+const isTinyAsrCatalogModel = (model: ModelInfo): boolean =>
+  !model.is_custom && model.filename.endsWith(".tzf");
+
 // Extract a GGUF quantization label from a filename, if present (e.g. "Q8_0").
 const quantOf = (filename: string): string | null => {
   const match = filename.match(
@@ -44,7 +47,7 @@ export const toTableModel = (info: ModelInfo, t: TFunction): TableModel => {
       ? "custom"
       : isLegacyModel(info)
         ? "legacy"
-        : model?.curated
+        : model?.curated || isTinyAsrCatalogModel(info)
           ? "curated"
           : "catalog",
     model,

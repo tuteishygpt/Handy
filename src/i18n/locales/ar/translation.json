@@ -431,6 +431,27 @@
       "rescan": {
         "label": "إعادة الفحص",
         "tooltip": "إعادة الفحص بحثًا عن النماذج المضافة إلى مجلد النماذج أو ذاكرة Hugging Face التخزينية المؤقتة خارج Handy"
+      },
+      "beAsrVersions": {
+        "title": "Belarusian ASR Versions (Hugging Face)",
+        "updateBadge": "Update available",
+        "changeRepo": "Change repo",
+        "refresh": "Refresh versions from Hugging Face",
+        "repoPlaceholder": "owner/repo (e.g. archivartaunik/small_be_asr)",
+        "loadRepo": "Load",
+        "selectPlaceholder": "Select model version...",
+        "loading": "Checking versions on Hugging Face...",
+        "empty": "No .tzf versions loaded. Click refresh when online, or drop .tzf files into the models folder.",
+        "tagUpdate": "Update available",
+        "tagActive": "Active",
+        "tagDownloaded": "Downloaded",
+        "update": "Update",
+        "active": "Active",
+        "use": "Use",
+        "downloadAndUse": "Download and use",
+        "downloading": "Downloading {{percent}}%...",
+        "fetchError": "Failed to check model versions",
+        "prepareError": "Failed to prepare model version"
       }
     },
     "languages": {

@@ -10,6 +10,7 @@ import {
   type TableSection,
 } from "@/components/shared/modelTable/ModelTable";
 import RetiredModelsNotice from "./RetiredModelsNotice";
+import { BeAsrVersionsPanel } from "./BeAsrVersionsPanel";
 import { ModelRow } from "./ModelRow";
 import { Legend } from "./Legend";
 import { useModelEntries } from "./modelEntries";
@@ -154,6 +155,7 @@ export const ModelsSettings: React.FC<ModelsSettingsProps> = ({
       <div className="mx-[12px] mb-[16px] flex-none empty:hidden">
         <RetiredModelsNotice />
       </div>
+      <BeAsrVersionsPanel />
       <ModelTable
         grading={facts}
         filters={filters}

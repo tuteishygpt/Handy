@@ -431,6 +431,27 @@
       "rescan": {
         "label": "Пересканировать",
         "tooltip": "Пересканировать модели, добавленные в папку моделей или кэш Hugging Face вне Handy"
+      },
+      "beAsrVersions": {
+        "title": "Версии белорусской ASR (Hugging Face)",
+        "updateBadge": "Доступно обновление",
+        "changeRepo": "Сменить репозиторий",
+        "refresh": "Обновить список версий с Hugging Face",
+        "repoPlaceholder": "owner/repo (например, archivartaunik/small_be_asr)",
+        "loadRepo": "Загрузить",
+        "selectPlaceholder": "Выберите версию модели...",
+        "loading": "Проверка версий на Hugging Face...",
+        "empty": "Версии .tzf не загружены. Нажмите обновить при наличии интернета или поместите .tzf в папку models.",
+        "tagUpdate": "Есть обновление",
+        "tagActive": "Активна",
+        "tagDownloaded": "Скачана",
+        "update": "Обновить",
+        "active": "Активна",
+        "use": "Использовать",
+        "downloadAndUse": "Скачать и использовать",
+        "downloading": "Скачивание {{percent}}%...",
+        "fetchError": "Не удалось проверить версии модели",
+        "prepareError": "Не удалось подготовить версию модели"
       }
     },
     "languages": {
